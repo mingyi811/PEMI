@@ -1,49 +1,45 @@
+from pathlib import Path
+
 import numpy as np
-from config import beta
-from sklearn.linear_model import LinearRegression
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.preprocessing import PolynomialFeatures
-import numpy as np
-from config import beta
-from DeepPurpose import utils, dataset, CompoundPred
-import warnings
 import pandas as pd
-from DeepPurpose import DTI as models
-warnings.filterwarnings("ignore")
+
+
+DATA_PATH = Path(__file__).resolve().parents[3] / "data" / "davis_other_data_models.csv"
 
 
 def generate_data(n: int, seed: int):
     """
     Generate online data of size n from pre-generated DAVIS CSV:
-    - Load the pre-generated CSV 'davis_other_data.csv'.
+    - Load the pre-generated CSV 'davis_other_data_models.csv'.
     - Randomly select n samples using the given seed for reproducibility.
     Returns:
-        X_drugs: np.ndarray, shape (n,) - Drug SMILES strings
-        X_targets: np.ndarray, shape (n,) - Target protein sequences
         Y: np.ndarray, shape (n,) - True affinity labels (pKd)
-        muhat: np.ndarray, shape (n,) - Pre-computed model predictions
+        muhat_1, muhat_2, muhat_3: arrays of shape (n,) with precomputed model predictions
     """
     # Load the pre-generated CSV
-    data_df = pd.read_csv('data/davis_other_data_models.csv')
-    
+    data_df = pd.read_csv(DATA_PATH)
+
     # Check if n exceeds available samples
     if n > len(data_df):
         raise ValueError(f"Requested n={n} exceeds available samples in CSV ({len(data_df)})")
-    
+
     # Set seed for reproducibility
     np.random.seed(seed)
-    
+
     # Randomly select n indices
     select_indices = np.random.permutation(len(data_df))[:n]
-    
+
     # Select the rows
     selected_df = data_df.iloc[select_indices]
-    
+
+    # Extract arrays
+    # X_drugs = np.array(selected_df['SMILES'])
+    # X_targets = np.array(selected_df['Target Sequence'])
     Y = np.array(selected_df['Label'])
     muhat_1 = np.array(selected_df['muhat_1'])
     muhat_2 = np.array(selected_df['muhat_2'])
     muhat_3 = np.array(selected_df['muhat_3'])
-    
+
     return Y, muhat_1, muhat_2, muhat_3
 
 
@@ -59,6 +55,7 @@ def generate_data(n: int, seed: int):
 #         mu: np.ndarray, shape (n,)
 #     """
 #     """
+#     Use separate seeded random streams for reproducibility.
 #     """
 #     if n == 0:
 #         return np.array([]), np.array([]), np.array([]), np.array([]), np.array([])
@@ -85,12 +82,12 @@ def generate_data(n: int, seed: int):
 # def predict(x_train, y_train, x_test, model_type: str = "linear"):
 #     """
 #     Fits a linear regression model or a random forest model or a polynomial regression model using training data and predicts on test data.
-    
+
 #     Parameters:
 #     x_train: array-like, training features
 #     y_train: array-like, training target
 #     x_test: array-like, test features
-    
+
 #     Returns:
 #     mu_test: array-like, predicted values on test data
 #     """

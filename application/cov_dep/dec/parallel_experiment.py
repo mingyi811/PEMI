@@ -1,20 +1,28 @@
+# Limit numerical-library threads before importing NumPy.
 import os
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
-# Main imports
+# Experiment imports.
 import numpy as np
 import random
 from typing import Tuple, List
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from tqdm import tqdm
 import csv
-from config import M, alpha, reference_set_method  
-from data import generate_data
-from selection import selection_rule, selection_rule_2, selection_rule_final
-from interval import construct_prediction_interval
+
+if __package__:
+    from .config import M, alpha, reference_set_method  # , selection_rule_key, interval_method_key
+    from .data import generate_data
+    from .selection import selection_rule, selection_rule_2, selection_rule_final
+    from .interval import construct_prediction_interval
+else:
+    from config import M, alpha, reference_set_method  # , selection_rule_key, interval_method_key
+    from data import generate_data
+    from selection import selection_rule, selection_rule_2, selection_rule_final
+    from interval import construct_prediction_interval
 import matplotlib.pyplot as plt
 
 
@@ -31,12 +39,14 @@ def run_randomized_quantile_interval_experiment(
     quantile_method: str = "upper",
     reference_set_method: str = reference_set_method,
     seed: int = 0
-) -> Tuple[List[Tuple[int, bool, float, bool, float]], int]:
+) -> Tuple[List[Tuple[int, bool, float, bool, float, float]], int]:
     """
     Returns:
-      - t_records: List[(t, is_covered, length, is_inf, cal_size)]
-      - selected: number of selected t in this run
+      - t_records: List[(t, is_covered, length, is_inf, Cal, B)]
+      - selected: the number of selected time points in the run
     """
+    # X_on, Y_on, mu_on = generate_data(n_online, seed)
+    # X_off, Y_off, mu_off = generate_data(n_offline, seed)
     Y_all, mu_all = generate_data(n_online+n_offline, seed)
     Y_on = Y_all[:n_online]
     mu_on = mu_all[:n_online]
@@ -47,8 +57,17 @@ def run_randomized_quantile_interval_experiment(
     selected = 0
 
     for t in range(n_online):
+        # sel = selection_rule(X_on[t, 0], sum(history))
         sel = selection_rule_final(mu_on[t], sum(history))
         history.append(sel)
+        # cum=0
+        # for j in range(t):
+        #     if selection_rule_2(X_on[j, 0], cum, j, t):
+        #         cum += 1
+        #     else:
+        #         continue
+        # sel = selection_rule_2(X_on[t, 0], cum, t, t)
+        # history.append(sel)
         if not sel:
             continue
         selected += 1
@@ -56,20 +75,21 @@ def run_randomized_quantile_interval_experiment(
             t, Y_on, mu_on, Y_off, mu_off, history, M, alpha, quantile_method, reference_set_method
         )
         iscov = is_covered(Y_on[t], interval[:2])
-        lower, upper = interval[:2]  
-        length = upper - lower
+        lower, upper = interval[:2]  # The first two elements are the interval endpoints.
+        length = upper - lower if lower <= upper else 0.0
         is_inf = not np.isfinite(length)
-        cal_size = interval[2]       
-        t_records.append((t, iscov, length, is_inf, cal_size))
+        cal_size, b_size = interval[2:4]
+        t_records.append((t, iscov, length, is_inf, cal_size, b_size))
     return t_records, selected
 
 
-# Parallel worker: run single experiment for one seed
+# ---------------- Worker for a single seed ----------------
 def _worker_one_run(run_id: int, n_online: int, n_offline: int, quantile_method: str, base_seed: int, reference_set_method: str):
     """
-    Returns (run_id, selected, t_records)
-    t_records: List[(t, iscov, length, is_inf, cal_size)]
+    Return (run_id, selected, t_records).
+    t_records: List[(t, iscov, length, is_inf, Cal, B)]
     """
+    # Seed the random number generators for reproducibility.
     np.random.seed(base_seed + 2)
     random.seed(base_seed + 2)
 
@@ -87,24 +107,24 @@ def main():
     import datetime
     import pandas as pd
 
-    # List of n_online values to test
-    n_online_list = [100]
+    # Online horizons to evaluate.
+    n_online_list = [200]
     n_offline = 0
-    # Number of runs
-    n_runs = 1000
+    # Number of Monte Carlo runs.
+    n_runs = 10000
 
-    # Generate timestamped filenames and directories
+    # Create timestamped output paths.
     timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     script_dir = os.path.dirname(os.path.abspath(__file__))
     results_dir = os.path.join(script_dir, "experiment_results")
     os.makedirs(results_dir, exist_ok=True)
 
-    # Text summary file
+    # Text summary.
     filename = os.path.join(results_dir, f"results_{timestamp}.txt")
-    # Raw records CSV (all run×t)
+    # CSV with raw records for each run and time.
     csv_path = os.path.join(results_dir, f"records_{timestamp}.csv")
 
-    # Write experiment parameters to txt
+    # Write the experiment settings to the summary.
     with open(filename, 'w') as f:
         f.write(f"Experiment Results - {timestamp}\n")
         f.write("="*50 + "\n")
@@ -115,23 +135,25 @@ def main():
         f.write(f"M: {M}\n")
         f.write("="*50 + "\n\n")
 
-    # Initialize CSV header
+    # Write the CSV header.
     with open(csv_path, "w", newline="") as fcsv:
         writer = csv.writer(fcsv)
         writer.writerow([
             "method", "n_online", "run_id", "t",
-            "is_covered", "length", "is_inf", "cal_size",
+            "is_covered", "length", "is_inf", "Cal", "B",
             "selected_total"
         ])
 
-    # Number of parallel workers (limit to 6 to avoid over-parallelization and BLAS multi-threading)
+    # Limit the number of worker processes.
     max_workers = min(6, os.cpu_count() or 4)
 
-    # Outer progress bar: method×n_online groups
+    # Track progress across methods and horizons.
     total_groups = len(["upper", "randomize"]) * len(n_online_list)
+    #total_groups = len(["randomize"]) * len(n_online_list)
     group_bar = tqdm(total=total_groups, desc="All groups", position=0)
 
     for method in ["upper", "randomize"]:
+    #for method in ["randomize"]:
         print(f"\nRunning experiments for {method} quantile method...")
 
         for n_online in n_online_list:
@@ -148,7 +170,7 @@ def main():
                         base_seed=run_id
                     ))
 
-                # Inner progress bar for this group
+                # Track progress for the current group.
                 with open(csv_path, "a", newline="") as fcsv:
                     writer = csv.writer(fcsv)
                     inner_bar = tqdm(
@@ -160,20 +182,21 @@ def main():
                     for fut in as_completed(futures):
                         run_id, selected, t_records = fut.result()
                         if len(t_records) == 0:
-                            # Placeholder row for selected_total statistics
+                            # Record runs with no selections.
                             writer.writerow([
                                 method, n_online, run_id, -1,
-                                "", "", "", "",
+                                "", "", "", "", "",
                                 selected
                             ])
                         else:
-                            for (t, iscov, length, is_inf, cal_size) in t_records:
+                            for (t, iscov, length, is_inf, cal_size, b_size) in t_records:
                                 writer.writerow([
                                     method, n_online, run_id, t,
                                     int(iscov),
                                     length,
                                     int(is_inf),
                                     float(cal_size),
+                                    float(b_size),
                                     selected
                                 ])
                         inner_bar.update(1)
@@ -183,10 +206,10 @@ def main():
     group_bar.close()
     print(f"\nRaw per-t records saved to CSV: {csv_path}")
 
-    # Read CSV and reuse original statistics and plotting logic
+    # Read the CSV for summary statistics and plotting.
     df = pd.read_csv(csv_path)
 
-    # Output detailed table and plot only for the first n_online (consistent with original logic)
+    # Report detailed statistics and plots for the first horizon.
     n_online = n_online_list[0]
 
     summary_upper = []
@@ -195,9 +218,10 @@ def main():
     all_t_records_randomize = []
 
     for method_name in ["upper", "randomize"]:
+    #for method_name in ["randomize"]:
         df_m = df[(df["method"] == method_name) & (df["n_online"] == n_online)]
 
-        # Get selected_total first value by run_id
+        # Take the first selected_total for each run.
         sel_by_run = (
             df_m[["run_id", "selected_total"]]
             .drop_duplicates(subset=["run_id"])
@@ -206,20 +230,21 @@ def main():
         )
         selected_counts = sel_by_run.to_list()
 
-        # Filter out placeholder rows with t<0
+        # Remove placeholder rows with t < 0.
         df_m_t = df_m[df_m["t"] >= 0].copy()
 
-        # Assemble all_t_records_* list structure
+        # Assemble the records for each quantile method.
         all_t_records = [
             (int(row.t),
              bool(row.is_covered),
              row.length,
              bool(row.is_inf),
-             float(row.cal_size))
+             float(row.Cal),
+             float(row.B))
             for _, row in df_m_t.iterrows()
         ]
 
-        # Compute selection conditional metrics for each t (consistent with original)
+        # Compute selection-conditional statistics by time.
         t_to_cov = {}
         t_to_cov_count = {}
         t_to_len = {}
@@ -228,8 +253,10 @@ def main():
         t_to_inf_count = {}
         t_to_cal = {}
         t_to_cal_count = {}
+        t_to_b = {}
+        t_to_b_count = {}
 
-        for t, iscov, length, is_inf, cal_size in all_t_records:
+        for t, iscov, length, is_inf, cal_size, b_size in all_t_records:
             t_to_cov.setdefault(t, 0)
             t_to_cov_count.setdefault(t, 0)
             t_to_len.setdefault(t, 0.0)
@@ -238,6 +265,8 @@ def main():
             t_to_inf_count.setdefault(t, 0)
             t_to_cal.setdefault(t, 0.0)
             t_to_cal_count.setdefault(t, 0)
+            t_to_b.setdefault(t, 0.0)
+            t_to_b_count.setdefault(t, 0)
 
             t_to_cov[t] += int(iscov)
             t_to_cov_count[t] += 1
@@ -251,6 +280,8 @@ def main():
 
             t_to_cal[t] += float(cal_size)
             t_to_cal_count[t] += 1
+            t_to_b[t] += float(b_size)
+            t_to_b_count[t] += 1
 
         t_vals = sorted(t_to_cov.keys())
         t_covs = [t_to_cov[t] / t_to_cov_count[t] for t in t_vals]
@@ -260,58 +291,63 @@ def main():
         ]
         t_inf_fracs = [t_to_inf[t] / t_to_inf_count[t] for t in t_vals]
         t_cals = [t_to_cal[t] / t_to_cal_count[t] for t in t_vals]
+        t_bs = [t_to_b[t] / t_to_b_count[t] for t in t_vals]
         avg_sel = float(np.nanmean(selected_counts)) if len(selected_counts) > 0 else np.nan
 
         if method_name == "upper":
-            summary_upper.append((n_online, t_vals, t_covs, t_lens, t_inf_fracs, t_cals, avg_sel))
+            summary_upper.append((n_online, t_vals, t_covs, t_lens, t_inf_fracs, t_cals, t_bs, avg_sel))
             all_t_records_upper = all_t_records
         else:
-            summary_randomize.append((n_online, t_vals, t_covs, t_lens, t_inf_fracs, t_cals, avg_sel))
+            summary_randomize.append((n_online, t_vals, t_covs, t_lens, t_inf_fracs, t_cals, t_bs, avg_sel))
             all_t_records_randomize = all_t_records
 
-    # Print and plot (reusing original logic)
+    # Print the results and generate the plots.
     print("\nPer-t selection conditional statistics (mean/std across simulations):")
-    header = ("Method", "t", "Count", "CovMean", "CovStd", "LenMedian", "LenStd", "InfFracMean", "InfFracStd", "CalMean", "CalStd")
-    header_str = "{:>10} | {:>4} | {:>6} | {:>7} | {:>7} | {:>7} | {:>7} | {:>11} | {:>11} | {:>8} | {:>8}".format(*header)
+    header = ("Method", "t", "Count", "CovMean", "CovStd", "LenMedian", "LenStd", "InfFracMean", "InfFracStd", "CalMean", "CalStd", "BMean", "BStd")
+    header_str = "{:>10} | {:>4} | {:>6} | {:>7} | {:>7} | {:>7} | {:>7} | {:>11} | {:>11} | {:>8} | {:>8} | {:>8} | {:>8}".format(*header)
     print(header_str)
-    print("-"*102)
+    print("-"*len(header_str))
 
     with open(filename, 'a') as f:
         f.write("Per-t selection conditional statistics (mean/std across simulations):\n")
         f.write(header_str + "\n")
-        f.write("-"*102 + "\n")
+        f.write("-"*len(header_str) + "\n")
 
     for method_name, all_t_records_method in [("Upper", all_t_records_upper), ("Randomize", all_t_records_randomize)]:
+    #for method_name, all_t_records_method in [("Randomize", all_t_records_randomize)]:
         n_online, t_vals, *_ = summary_upper[0] if method_name == "Upper" else summary_randomize[0]
         t_cov_list = {t: [] for t in t_vals}
         t_len_list = {t: [] for t in t_vals}
         t_inf_list = {t: [] for t in t_vals}
         t_cal_list = {t: [] for t in t_vals}
-        for t, iscov, length, is_inf, cal_size in all_t_records_method:
+        t_b_list = {t: [] for t in t_vals}
+        for t, iscov, length, is_inf, cal_size, b_size in all_t_records_method:
             if t in t_cov_list:
                 t_cov_list[t].append(iscov)
                 t_len_list[t].append(length)
                 t_inf_list[t].append(is_inf)
                 t_cal_list[t].append(cal_size)
+                t_b_list[t].append(b_size)
 
         for t in t_vals:
             cov_arr = np.array(t_cov_list[t])
             len_arr = np.array(t_len_list[t])
             inf_arr = np.array(t_inf_list[t])
             cal_arr = np.array(t_cal_list[t])
+            b_arr = np.array(t_b_list[t])
             count = len(cov_arr)
             if count == 0:
-                row_str = f"{method_name:>10} | {t:4d} | {count:6d} | {'-':>7} | {'-':>7} | {'-':>7} | {'-':>7} | {'-':>11} | {'-':>11} | {'-':>8} | {'-':>8}"
+                row_str = f"{method_name:>10} | {t:4d} | {count:6d} | {'-':>7} | {'-':>7} | {'-':>7} | {'-':>7} | {'-':>11} | {'-':>11} | {'-':>8} | {'-':>8} | {'-':>8} | {'-':>8}"
             else:
                 with np.errstate(invalid='ignore'):
-                    row_str = f"{method_name:>10} | {t:4d} | {count:6d} | {np.nanmean(cov_arr):7.3f} | {np.nanstd(cov_arr):7.3f} | {np.nanmedian(len_arr):7.3f} | {np.nanstd(len_arr):7.3f} | {np.nanmean(inf_arr):11.3f} | {np.nanstd(inf_arr):11.3f} | {np.nanmean(cal_arr):8.3f} | {np.nanstd(cal_arr):8.3f}"
+                    row_str = f"{method_name:>10} | {t:4d} | {count:6d} | {np.nanmean(cov_arr):7.3f} | {np.nanstd(cov_arr):7.3f} | {np.nanmedian(len_arr):7.3f} | {np.nanstd(len_arr):7.3f} | {np.nanmean(inf_arr):11.3f} | {np.nanstd(inf_arr):11.3f} | {np.nanmean(cal_arr):8.3f} | {np.nanstd(cal_arr):8.3f} | {np.nanmean(b_arr):8.3f} | {np.nanstd(b_arr):8.3f}"
             print(row_str)
             with open(filename, 'a') as f:
                 f.write(row_str + "\n")
 
     print(f"\nResults saved to: {filename}")
 
-    # Plot four subplots
+    # Draw the four panels.
     plot_filename = os.path.join(results_dir, f"plot_{timestamp}.png")
     fig, axes = plt.subplots(2, 2, figsize=(15, 8))
     metrics = [
@@ -323,12 +359,13 @@ def main():
 
     method_data = []
     for method_name, all_t_records_method in [("Upper", all_t_records_upper), ("Randomize", all_t_records_randomize)]:
+    #for method_name, all_t_records_method in [("Randomize", all_t_records_randomize)]:
         n_online, t_vals, *_ = summary_upper[0] if method_name == "Upper" else summary_randomize[0]
         t_cov_list = {t: [] for t in t_vals}
         t_len_list = {t: [] for t in t_vals}
         t_inf_list = {t: [] for t in t_vals}
         t_cal_list = {t: [] for t in t_vals}
-        for t, iscov, length, is_inf, cal_size in all_t_records_method:
+        for t, iscov, length, is_inf, cal_size, _b_size in all_t_records_method:
             if t in t_cov_list:
                 t_cov_list[t].append(iscov)
                 t_len_list[t].append(length)

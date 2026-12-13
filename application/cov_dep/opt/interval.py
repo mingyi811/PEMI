@@ -1,45 +1,126 @@
-# File: decision_permutation/interval.py
-import numpy as np
 import math
-from typing import Tuple, List, Callable
-from config import j_feature, method
-from selection import selection_rule_optimization
+from typing import List, Tuple
 
-def get_smoothed_cutoff_with_N1(scores: List[float], alpha: float, N1: int, quantile_method: str) -> float:
+import numpy as np
+
+if __package__:
+    from .config import method, reference_set_method
+    from .selection import selection_rule_optimization
+else:
+    from config import method, reference_set_method
+    from selection import selection_rule_optimization
+
+
+def get_smoothed_cutoff_with_N1(
+    scores: List[float],
+    alpha: float,
+    N1: int,
+    quantile_method: str
+) -> float:
+    """Invert the PEMI p-value for the candidate residual ``v_test``.
+
+    ``scores`` contains the visible conformity scores from reference
+    permutations whose test position is not occupied by the observed test
+    point. ``N1`` counts the other reference permutations; their conformity
+    scores are equal to the candidate residual itself.
+
+    The prediction set uses the strict condition ``p(v) > alpha``. A return
+    value of ``+inf`` accepts every residual, while ``-inf`` accepts none.
+    For randomized p-values, ``nextafter`` represents a boundary that is
+    accepted strictly from below but rejected at equality.
     """
-    Compute p-value for a given v_test using randomized smoothing.
-    p(y) = (#{scores > v_test} + U * (#{scores == v_test} + N1)) / (len(scores) + N1)
-    """
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie strictly between 0 and 1.")
+    if N1 < 0:
+        raise ValueError("N1 must be nonnegative.")
+
+    scores_arr = np.asarray(scores, dtype=float)
+    if np.any(np.isnan(scores_arr)):
+        raise ValueError("scores contains NaN.")
+
+    total = len(scores_arr) + N1
+    if total <= 0:
+        raise ValueError(
+            "The reference collection is empty: "
+            "len(scores) + N1 must be positive."
+        )
+
+    unique_scores, multiplicities = np.unique(
+        scores_arr,
+        return_counts=True
+    )
+
     if quantile_method == "upper":
-        scores_arr = np.array(scores)
-        total = len(scores_arr) + N1  # N1 includes scores same as observed data 
-        v_upper = math.inf
-        for v in np.sort(np.unique(scores_arr))[::-1]:
-            num_gt = np.sum(scores_arr > v)
-            num_eq = np.sum(scores_arr == v)
-            p_val = (num_gt + (num_eq + N1)) / (total)
-            if p_val > alpha:  
-                return v_upper  # Return the last v where pvalue <= alpha
-            v_upper = v
-        return v_upper
+        # For v above every visible score, only the N1 candidate-dependent
+        # score copies contribute to the p-value.
+        if N1 / total > alpha:
+            return math.inf
 
-    elif quantile_method == "randomize":
-        scores_arr = np.array(scores)
-        total = len(scores_arr) + N1
-        U=np.random.uniform(0,1)
-        v_upper = math.inf
-        for v in np.sort(np.unique(scores_arr))[::-1]:
-            num_gt = np.sum(scores_arr > v)
-            num_eq = np.sum(scores_arr == v)
-            p_val = (num_gt + U * (num_eq + N1)) / (total)
-            if p_val > alpha:
-                return v_upper
-            v_upper = v
-        return v_upper
-    else:
-        raise ValueError(f"Unknown method: {quantile_method!r}")
+        num_gt = 0
+        for v, multiplicity in zip(
+            unique_scores[::-1],
+            multiplicities[::-1]
+        ):
+            multiplicity = int(multiplicity)
+            p_val_at_v = (num_gt + multiplicity + N1) / total
+            if p_val_at_v > alpha:
+                return float(v)
+            num_gt += multiplicity
 
-    
+        return -math.inf
+
+    if quantile_method == "randomize":
+        U = float(np.random.uniform(0, 1))
+
+        if U * N1 / total > alpha:
+            return math.inf
+
+        num_gt = 0
+        for v, multiplicity in zip(
+            unique_scores[::-1],
+            multiplicities[::-1]
+        ):
+            multiplicity = int(multiplicity)
+
+            p_val_at_v = (num_gt + U * (multiplicity + N1)) / total
+            if p_val_at_v > alpha:
+                return float(v)
+
+            p_val_below_v = (
+                num_gt + multiplicity + U * N1
+            ) / total
+            if p_val_below_v > alpha:
+                return float(np.nextafter(float(v), -math.inf))
+
+            num_gt += multiplicity
+
+        return -math.inf
+
+    raise ValueError(f"Unknown method: {quantile_method!r}")
+
+
+def get_standard_conformal_cutoff(
+    scores: List[float],
+    alpha: float
+) -> float:
+    """Return the standard non-randomized split-conformal cutoff."""
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie strictly between 0 and 1.")
+
+    scores_arr = np.asarray(scores, dtype=float)
+    if np.any(np.isnan(scores_arr)):
+        raise ValueError("scores contains NaN.")
+
+    n = len(scores_arr)
+    if n == 0:
+        return math.inf
+
+    rank = math.ceil((n + 1) * (1 - alpha))
+    if rank > n:
+        return math.inf
+
+    return float(np.partition(scores_arr, rank - 1)[rank - 1])
+
 
 def construct_prediction_interval(
     t: int,
@@ -54,119 +135,118 @@ def construct_prediction_interval(
     M: int,
     alpha: float,
     quantile_method: str = "upper",
-    reference_set_method: str = "ours"
-) -> Tuple[float, float, int]:
+    reference_set_method: str = reference_set_method
+) -> Tuple[float, float, int, int]:
+    """Build a selection-conditional interval at online time ``t``.
+
+    The optimization selection rule consumes the three model-prediction
+    histories through the current point. The conformity score continues to
+    use model 1, matching the original implementation in this directory.
+
+    Returns ``(lower, upper, cal_size, b_size)``, where ``cal_size`` is the
+    full selection-preserving reference collection and ``b_size`` is the
+    number of its visible, label-independent conformity scores.
     """
-    Build symmetric prediction interval at time t.
-    This function works with selection_rule of form (X_j_val, cum_selected) -> bool
-    or (mu_t, mu_history) -> bool, depending on the rule logic.
-    """
+    n_off = len(mu_off_1)
+    current_index = n_off + t
+
+    mu_aug_1 = np.concatenate((mu_off_1, mu_on_1))
+    mu_aug_2 = np.concatenate((mu_off_2, mu_on_2))
+    mu_aug_3 = np.concatenate((mu_off_3, mu_on_3))
+    Y_aug = np.concatenate((Y_off, Y_on))
+
     if reference_set_method == "ours":
-        n_off = len(mu_off_1)
-        mu_aug_1 = np.concatenate((mu_off_1,mu_on_1))
-        mu_aug_2 = np.concatenate((mu_off_2,mu_on_2))
-        mu_aug_3 = np.concatenate((mu_off_3,mu_on_3))
-        Y_aug = np.concatenate((Y_off,Y_on))
-        if t+n_off == 0:
-            return -math.inf, math.inf, 0
-        i = t
-        indices_aug = list(range(i + n_off + 1))
-        base_perm_aug = tuple(indices_aug)  # base_perm is the permutation of observed data
+        indices_aug = list(range(current_index + 1))
+        base_perm_aug = tuple(indices_aug)
 
+        def permutation_is_selected(pi: Tuple[int, ...]) -> bool:
+            permuted_indices = list(pi)
+            selection_slice = slice(n_off, current_index + 1)
+            return bool(
+                selection_rule_optimization(
+                    mu_aug_1[permuted_indices][selection_slice],
+                    mu_aug_2[permuted_indices][selection_slice],
+                    mu_aug_3[permuted_indices][selection_slice],
+                    method=method
+                )
+            )
+
+        # One fixed identity plus M iid uniform draws with replacement.
+        # Duplicate draws are retained as distinct Monte Carlo samples.
         perms_list_aug = [base_perm_aug]
-        max_perms_aug = min(M + 1, math.factorial(i + n_off + 1))
-        # perms_list is the list of initial random permutations
+        perms_list_aug.extend(
+            tuple(np.random.permutation(indices_aug))
+            for _ in range(M)
+        )
 
-        # Method 1: use simplest random permutation
-        while len(perms_list_aug) < max_perms_aug:
-            pi = tuple(np.random.permutation(indices_aug))
-            if pi not in perms_list_aug:
-                perms_list_aug.append(pi)
-
-        perms_selected = []
-        for pi in perms_list_aug:
-            mu_pi_1 = mu_aug_1[list(pi)][n_off:i+n_off+1]  # From n_off to i, exclude offline data
-            mu_pi_2 = mu_aug_2[list(pi)][n_off:i+n_off+1]
-            mu_pi_3 = mu_aug_3[list(pi)][n_off:i+n_off+1]
-            if selection_rule_optimization(mu_pi_1, mu_pi_2, mu_pi_3, method=method):
+        # The caller reaches this function only for an observed selected
+        # point, so the identity is included by definition. Other references
+        # must preserve the selection event.
+        perms_selected = [base_perm_aug]
+        for pi in perms_list_aug[1:]:
+            if permutation_is_selected(pi):
                 perms_selected.append(pi)
+
         cal_size = len(perms_selected)
-
         N1 = 0
         scores: List[float] = []
+
         for pi in perms_selected:
-            if pi[i+n_off] == i+n_off:
-                N1 += 1  # N1: we don't know exact score but know this permutation's score equals observed data's score
+            test_original_index = pi[current_index]
+            if test_original_index == current_index:
+                N1 += 1
             else:
-                k = pi[i+n_off]
-                scores.append(abs(Y_aug[k] - mu_aug_1[k]))  # Use residual of the last point as score
+                scores.append(
+                    float(
+                        abs(
+                            Y_aug[test_original_index]
+                            - mu_aug_1[test_original_index]
+                        )
+                    )
+                )
 
-        if not scores:
-            return -math.inf, math.inf, 0
-        scores.append(math.inf)  # Append inf to scores
+        if cal_size != len(scores) + N1:
+            raise RuntimeError(
+                "Reference-set accounting error: "
+                "cal_size must equal len(scores) + N1."
+            )
 
-        v_cut = get_smoothed_cutoff_with_N1(scores, alpha, N1, quantile_method=quantile_method)
-        return mu_on_1[t] - v_cut, mu_on_1[t] + v_cut, cal_size
-    
-    elif reference_set_method == "jomi":
-        n_off = len(mu_off_1)
-        mu_aug_1 = np.concatenate((mu_off_1,mu_on_1))
-        mu_aug_2 = np.concatenate((mu_off_2,mu_on_2))
-        mu_aug_3 = np.concatenate((mu_off_3,mu_on_3))
-        Y_aug = np.concatenate((Y_off,Y_on))
-        if t+n_off == 0:
-            return -math.inf, math.inf, 0
-        i = t
-        indices_aug = list(range(i + n_off + 1))
-        base_perm_aug = tuple(indices_aug)  # base_perm is the permutation of observed data
+        b_size = len(scores)
+        # No artificial +inf is appended: the denominator is exactly the
+        # size of the selection-preserving reference collection.
+        v_cut = get_smoothed_cutoff_with_N1(
+            scores=scores,
+            alpha=alpha,
+            N1=N1,
+            quantile_method=quantile_method
+        )
 
-        perms_list_aug = [base_perm_aug]
+        return (
+            mu_on_1[t] - v_cut,
+            mu_on_1[t] + v_cut,
+            cal_size,
+            b_size
+        )
 
-        for j in range(i+n_off):
-            # Set pi to permutation with positions j and i+n_off swapped
-            pi = list(base_perm_aug)
-            pi[j], pi[i+n_off] = pi[i+n_off], pi[j]
-            perms_list_aug.append(tuple(pi))
+    if reference_set_method == "vanilla":
+        # Every labeled point before the current online observation: all
+        # offline data and online observations 0, ..., t - 1.
+        scores = list(
+            np.abs(
+                Y_aug[:current_index]
+                - mu_aug_1[:current_index]
+            )
+        )
+        cal_size = len(scores)
+        v_cut = get_standard_conformal_cutoff(scores, alpha)
 
-        perms_selected = []
-        for pi in perms_list_aug:
-            mu_pi_1 = mu_aug_1[list(pi)][n_off:i+n_off+1]
-            mu_pi_2 = mu_aug_2[list(pi)][n_off:i+n_off+1]
-            mu_pi_3 = mu_aug_3[list(pi)][n_off:i+n_off+1]
-            if selection_rule_optimization(mu_pi_1, mu_pi_2, mu_pi_3, method=method):
-                perms_selected.append(pi)
-        cal_size = len(perms_selected)
+        return (
+            mu_on_1[t] - v_cut,
+            mu_on_1[t] + v_cut,
+            cal_size,
+            cal_size
+        )
 
-        N1 = 0
-        scores: List[float] = []
-        for pi in perms_selected:
-            if pi[i+n_off] == i+n_off:
-                N1 += 1  # N1: we don't know exact score but know this permutation's score equals observed data's score
-            else:
-                k = pi[i+n_off]
-                scores.append(abs(Y_aug[k] - mu_aug_1[k]))  # Use residual of the last point as score
-
-        if not scores:
-            return -math.inf, math.inf, 0
-        scores.append(math.inf)  # Append inf to scores
-
-        v_cut = get_smoothed_cutoff_with_N1(scores, alpha, N1, quantile_method=quantile_method)
-        return mu_on_1[t] - v_cut, mu_on_1[t] + v_cut, cal_size
-    elif reference_set_method == "vanilla":
-        n_off = len(mu_off_1)
-        mu_aug_1 = np.concatenate((mu_off_1,mu_on_1))
-        Y_aug = np.concatenate((Y_off,Y_on))
-        if t+n_off == 0:
-            return -math.inf, math.inf, 0
-        i = t
-        N1 = 0
-        cal_size = i+n_off
-
-        scores: List[float] = []
-        scores=list(np.abs(Y_aug[n_off:n_off+i]-mu_aug_1[n_off:n_off+i]))
-        scores.append(math.inf)  # Append inf to scores
-
-        v_cut = np.quantile(scores, 1-alpha, interpolation='higher')
-
-        return mu_on_1[t] - v_cut, mu_on_1[t] + v_cut, cal_size
-
+    raise ValueError(
+        f"Unknown reference_set_method: {reference_set_method!r}"
+    )

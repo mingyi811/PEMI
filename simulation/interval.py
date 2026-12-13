@@ -1,46 +1,212 @@
-import numpy as np
-import math
-from typing import Tuple, List, Callable
-from config import j_feature, method, reference_set_method
-from selection import selection_rule_covariate_dependent
-from quantile_forest import RandomForestQuantileRegressor
-from typing import Optional
+from __future__ import annotations
 
-def get_smoothed_cutoff_with_N1(scores: List[float], alpha: float, N1: int, quantile_method: str) -> float:
+import math
+from typing import TYPE_CHECKING, List, Tuple
+
+import numpy as np
+
+if TYPE_CHECKING:
+    from quantile_forest import RandomForestQuantileRegressor
+
+if __package__:
+    from .config import method, reference_set_method
+    from .selection import selection_rule_covariate_dependent
+else:
+    from config import method, reference_set_method
+    from selection import selection_rule_covariate_dependent
+
+
+def get_smoothed_cutoff_with_N1(
+    scores: List[float],
+    alpha: float,
+    N1: int,
+    quantile_method: str
+) -> float:
     """
-    Compute p-value for a given v_test using randomized smoothing.
-    p(y) = (#{scores > v_test} + U * (#{scores == v_test} + N1)) / (len(scores) + N1)
+    Invert the PEMI p-value for the candidate score v_test.
+
+    `scores` contains the visible conformity scores from reference
+    permutations with pi(test_position) != observed_test_index.
+
+    `N1` is the number of reference permutations with
+    pi(test_position) == observed_test_index. For each such permutation,
+    the conformity score equals the candidate score v_test.
+
+    Non-randomized p-value:
+        p(v) = (#{s > v} + #{s == v} + N1) / (len(scores) + N1)
+
+    Randomized p-value:
+        p_rand(v) =
+            (#{s > v} + U * (#{s == v} + N1))
+            / (len(scores) + N1)
+
+    The prediction set uses the strict condition p(v) > alpha.
+
+    Returns
+    -------
+    float
+        +inf means every score is accepted.
+        A finite value q means scores up to q are accepted.
+        -inf means no finite score is accepted.
+
+        For the randomized method, when the exact accepted region is
+        v < q rather than v <= q, the largest floating-point number
+        strictly below q is returned.
     """
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie strictly between 0 and 1.")
+
+    if N1 < 0:
+        raise ValueError("N1 must be nonnegative.")
+
+    scores_arr = np.asarray(scores, dtype=float)
+
+    if np.any(np.isnan(scores_arr)):
+        raise ValueError("scores contains NaN.")
+
+    total = len(scores_arr) + N1
+
+    if total <= 0:
+        raise ValueError(
+            "The reference collection is empty: "
+            "len(scores) + N1 must be positive."
+        )
+
+    unique_scores, multiplicities = np.unique(
+        scores_arr,
+        return_counts=True
+    )
+
     if quantile_method == "upper":
-        scores_arr = np.array(scores) 
-        total = len(scores_arr) + N1 
-        v_upper = math.inf
-        for v in np.sort(np.unique(scores_arr))[::-1]:
-            num_gt = np.sum(scores_arr > v)
-            num_eq = np.sum(scores_arr == v)
-            p_val = (num_gt + (num_eq + N1)) / (total)
-            if p_val > alpha: 
-                return v_upper 
-            v_upper = v
-        return v_upper
+        # For v above every visible score, only the N1 score copies
+        # equal to the candidate score contribute to the p-value.
+        if N1 / total > alpha:
+            return math.inf
+
+        num_gt = 0
+
+        for v, multiplicity in zip(
+            unique_scores[::-1],
+            multiplicities[::-1]
+        ):
+            multiplicity = int(multiplicity)
+
+            p_val_at_v = (
+                num_gt
+                + multiplicity
+                + N1
+            ) / total
+
+            if p_val_at_v > alpha:
+                return float(v)
+
+            num_gt += multiplicity
+
+        # For alpha in (0, 1), this is reachable only in a degenerate
+        # numerical situation.
+        return -math.inf
 
     elif quantile_method == "randomize":
-        scores_arr = np.array(scores)
-        total = len(scores_arr) + N1
-        U=np.random.uniform(0,1)
-        v_upper = math.inf
-        for v in np.sort(np.unique(scores_arr))[::-1]:
-            num_gt = np.sum(scores_arr > v)
-            num_eq = np.sum(scores_arr == v)
-            p_val = (num_gt + U * (num_eq + N1)) / (total)
-            if p_val > alpha:
-                return v_upper
-            v_upper = v
-        return v_upper
+        U = float(np.random.uniform(0, 1))
+
+        # P-value for v above every visible score.
+        if U * N1 / total > alpha:
+            return math.inf
+
+        num_gt = 0
+
+        for v, multiplicity in zip(
+            unique_scores[::-1],
+            multiplicities[::-1]
+        ):
+            multiplicity = int(multiplicity)
+
+            # The candidate score is exactly v.
+            p_val_at_v = (
+                num_gt
+                + U * (multiplicity + N1)
+            ) / total
+
+            if p_val_at_v > alpha:
+                return float(v)
+
+            # The candidate score is immediately below v. Scores equal
+            # to v now enter the strict-greater count with full weight.
+            p_val_below_v = (
+                num_gt
+                + multiplicity
+                + U * N1
+            ) / total
+
+            if p_val_below_v > alpha:
+                return float(np.nextafter(float(v), -math.inf))
+
+            num_gt += multiplicity
+
+        # Even scores below every visible score are rejected.
+        return -math.inf
+
     else:
         raise ValueError(f"Unknown method: {quantile_method!r}")
 
 
+def get_standard_conformal_cutoff(
+    scores: List[float],
+    alpha: float
+) -> float:
+    """
+    Return the standard non-randomized split-conformal cutoff.
+
+    For n calibration scores, this is the
+        ceil((n + 1) * (1 - alpha))-th
+    smallest calibration score. If that rank exceeds n, the cutoff is
+    +inf.
+    """
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie strictly between 0 and 1.")
+
+    scores_arr = np.asarray(scores, dtype=float)
+
+    if np.any(np.isnan(scores_arr)):
+        raise ValueError("scores contains NaN.")
+
+    n = len(scores_arr)
+
+    if n == 0:
+        return math.inf
+
+    rank = math.ceil((n + 1) * (1 - alpha))
+
+    if rank > n:
+        return math.inf
+
+    return float(np.partition(scores_arr, rank - 1)[rank - 1])
+
+
+def predict_cqr_bounds(
+    qrf_model: RandomForestQuantileRegressor,
+    X: np.ndarray,
+    alpha: float
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Predict the lower and upper conditional quantiles for a batch."""
+    if not 0 < alpha < 1:
+        raise ValueError("alpha must lie strictly between 0 and 1.")
+    cqr_quantiles = [alpha / 2.0, 1.0 - alpha / 2.0]
+    predictions = qrf_model.predict(X, quantiles=cqr_quantiles)
+    return predictions[:, 0], predictions[:, 1]
+
+
+def compute_cqr_score_batch(
+    qrf_model: RandomForestQuantileRegressor,
+    X: np.ndarray,
+    Y: np.ndarray,
+    alpha: float
+) -> np.ndarray:
+    """Return max(q_lower - Y, Y - q_upper) for each observation."""
+    if len(Y) == 0:
+        return np.empty(0, dtype=float)
+    q_lower, q_upper = predict_cqr_bounds(qrf_model, X, alpha)
+    return np.maximum(q_lower - Y, Y - q_upper)
 
 
 def construct_prediction_interval(
@@ -49,220 +215,119 @@ def construct_prediction_interval(
     mu_on: np.ndarray,
     Y_off: np.ndarray,
     mu_off: np.ndarray,
-    X_off: np.ndarray,
-    X_on: np.ndarray,
     M: int,
     alpha: float,
     quantile_method: str = "upper",
     reference_set_method: str = reference_set_method,
-    qrf_model: Optional[RandomForestQuantileRegressor] = None
-) -> Tuple[float, float, int]:
+    *,
+    X_off: np.ndarray | None = None,
+    X_on: np.ndarray | None = None,
+    qrf_model: RandomForestQuantileRegressor | None = None
+) -> Tuple[float, float, int, int]:
     """
-    Build symmetric prediction interval at time t.
-    This function works with selection_rule of form (X_j_val, cum_selected) -> bool
-    or (mu_t, mu_history) -> bool, depending on the rule logic.
+    Build a residual or CQR prediction interval at online time t.
+
+    Supply the fitted qrf_model and both feature arrays to use CQR.
+    The returned values are the lower bound, upper bound, Cal, and B.
+
+    The selection rule is covariate-dependent, so the selection-
+    preserving reference set does not depend on the candidate label y.
     """
+    if qrf_model is not None and (X_off is None or X_on is None):
+        raise ValueError("X_off and X_on must be provided for CQR intervals.")
+
+    n_off = len(mu_off)
+    current_index = n_off + t
+    mu_aug = np.concatenate((mu_off, mu_on))
+    Y_aug = np.concatenate((Y_off, Y_on))
+
     if reference_set_method == "ours":
-        n_off = len(mu_off)
-        X_aug = np.concatenate((X_off,X_on))
-        mu_aug = np.concatenate((mu_off,mu_on))
-        Y_aug = np.concatenate((Y_off,Y_on))
-        if t+n_off == 0:
-            return -math.inf, math.inf, 0
-        i = t
-        indices_aug = list(range(i + n_off + 1))
-        base_perm_aug = tuple(indices_aug)  # base_perm is the permutation of observed data
+        indices_aug = list(range(current_index + 1))
+        base_perm_aug = tuple(indices_aug)
 
+        def permutation_is_selected(pi: Tuple[int, ...]) -> bool:
+            permuted_indices = list(pi)
+            mu_hist = mu_aug[permuted_indices][n_off:current_index]
+            mu_test = mu_aug[permuted_indices][current_index]
+
+            return bool(
+                selection_rule_covariate_dependent(
+                    mu_test,
+                    mu_hist,
+                    method=method
+                )
+            )
+
+        # One fixed identity permutation plus M iid uniform draws with
+        # replacement. Duplicate permutations are retained.
         perms_list_aug = [base_perm_aug]
-        max_perms_aug = min(M + 1, math.factorial(i + 1 + n_off))
-        # perms_list is the list of initial random permutations
+        perms_list_aug.extend(
+            tuple(np.random.permutation(indices_aug))
+            for _ in range(M)
+        )
 
-        while len(perms_list_aug) < max_perms_aug:
-            pi = tuple(np.random.permutation(indices_aug))
-            if pi not in perms_list_aug:
-                perms_list_aug.append(pi)
+        # The identity is included by definition. Monte Carlo draws are
+        # retained only when they preserve the selection event.
+        perms_selected = [base_perm_aug]
 
-        perms_selected = []
-        for pi in perms_list_aug:
-            mu_hist = mu_aug[list(pi)][n_off:i+n_off]  # From n_off to i-1, exclude offline data
-            mu_test = mu_aug[list(pi)][i+n_off]
-            if selection_rule_covariate_dependent(mu_test, mu_hist,method=method):
+        for pi in perms_list_aug[1:]:
+            if permutation_is_selected(pi):
                 perms_selected.append(pi)
+
         cal_size = len(perms_selected)
 
-        # score function: residual
-        # N1 = 0
-        # scores: List[float] = []
-        # for pi in perms_selected:
-        #     if pi[i+n_off] == i+n_off:
-        #         N1 += 1  # N1: we don't know exact score but know this permutation's score equals observed data's score
-        #     else:
-        #         k = pi[i+n_off]
-        #         scores.append(compute_cqr_score(qrf_model, X_aug[k], Y_aug[k]))
-        #         # scores.append(abs(Y_aug[k] - mu_aug[k]))  # Use residual of the last point as score
-
-        # if not scores:
-        #     return -math.inf, math.inf, 0
-        # scores.append(math.inf)  # Append inf to scores
-
-        # score function: CQR score
         N1 = 0
-        indices = []  # Collect indices where pi[i+n_off] != i+n_off
+        permuted_score_indices: List[int] = []
+
         for pi in perms_selected:
-            if pi[i+n_off] == i+n_off:
-                N1 += 1  # Count permutations where score equals observed data's score
+            test_original_index = pi[current_index]
+
+            if test_original_index == current_index:
+                N1 += 1
             else:
-                k = pi[i+n_off]
-                indices.append(k)  # Collect index k for batch processing
-
-        if not indices:
-            return -math.inf, math.inf, 0
-
-        # Compute scores for all collected indices in a batch
-        X_batch = X_aug[indices]  # Shape: (n_indices, n_features)
-        Y_batch = Y_aug[indices]  # Shape: (n_indices,)
-        scores = compute_cqr_score_batch(qrf_model, X_batch, Y_batch).tolist()
-        scores.append(math.inf)  # Append inf as before
-
-        v_cut = get_smoothed_cutoff_with_N1(scores, alpha, N1, quantile_method=quantile_method)
-        pred_test = qrf_model.predict(X_aug[n_off+i].reshape(1,-1), quantiles=[0.2, 0.8])
-        q_lower = pred_test[:,0][0]
-        q_upper = pred_test[:,1][0]
-
-        return q_lower - v_cut, q_upper + v_cut, cal_size
-
-
-    elif reference_set_method == "jomi":
-        n_off = len(mu_off)
-        mu_aug = np.concatenate((mu_off,mu_on))
-        X_aug = np.concatenate((X_off,X_on))
-        Y_aug = np.concatenate((Y_off,Y_on))
-        if t+n_off == 0:
-            return -math.inf, math.inf, 0
-        i = t
-        indices_aug = list(range(i + n_off + 1))
-        base_perm_aug = tuple(indices_aug)  # base_perm is the permutation of observed data
-
-        perms_list_aug = [base_perm_aug]
-
-        for j in range(i+n_off):
-            # Set pi to permutation with positions j and i+n_off swapped
-            pi = list(base_perm_aug)
-            pi[j], pi[i+n_off] = pi[i+n_off], pi[j]
-            perms_list_aug.append(tuple(pi))
-
-        perms_selected = []
-        for pi in perms_list_aug:
-            mu_hist = mu_aug[list(pi)][n_off:i+n_off]  # From n_off to i-1, exclude offline data
-            mu_test = mu_aug[list(pi)][i+n_off]
-            if selection_rule_covariate_dependent(mu_test, mu_hist,method=method):
-                perms_selected.append(pi)
-        cal_size = len(perms_selected)
-
-        # score function: residual
-        # N1 = 0
-        # scores: List[float] = []
-        # for pi in perms_selected:
-        #     if pi[i+n_off] == i+n_off:
-        #         N1 += 1  # N1: we don't know exact score but know this permutation's score equals observed data's score
-        #     else:
-        #         k = pi[i+n_off]
-
-        #         scores.append(compute_cqr_score(qrf_model, X_aug[k], Y_aug[k]))
-        #         # scores.append(abs(Y_aug[k] - mu_aug[k]))  # Use residual of the last point as score
-
-        # if not scores:
-        #     return -math.inf, math.inf, 0
-        # scores.append(math.inf)  # Append inf to scores
-        
-        # score function: CQR
-        N1 = 0
-        indices = []  # Collect indices where pi[i+n_off] != i+n_off
-        for pi in perms_selected:
-            if pi[i+n_off] == i+n_off:
-                N1 += 1  # Count permutations where score equals observed data's score
-            else:
-                k = pi[i+n_off]
-                indices.append(k)  # Collect index k for batch processing
-
-        if not perms_selected:
-            return -math.inf, math.inf, 0
-
-        # Compute scores for all collected indices in a batch
-        X_batch = X_aug[indices]  # Shape: (n_indices, n_features)
-        Y_batch = Y_aug[indices]  # Shape: (n_indices,)
-        scores = compute_cqr_score_batch(qrf_model, X_batch, Y_batch).tolist()
-        scores.append(math.inf)  # Append inf as before
-
-        v_cut = get_smoothed_cutoff_with_N1(scores, alpha, N1, quantile_method=quantile_method)
-        pred_test = qrf_model.predict(X_aug[n_off+i].reshape(1,-1), quantiles=[0.2, 0.8])
-        q_lower = pred_test[:,0][0]
-        q_upper = pred_test[:,1][0]
-
-        return q_lower - v_cut, q_upper + v_cut, cal_size
-
+                permuted_score_indices.append(test_original_index)
+        score_indices = permuted_score_indices
 
     elif reference_set_method == "vanilla":
-        n_off = len(mu_off)
-        mu_aug = np.concatenate((mu_off,mu_on))
-        X_aug = np.concatenate((X_off,X_on))
-        Y_aug = np.concatenate((Y_off,Y_on))
-        if t+n_off == 0:
-            return -math.inf, math.inf, 0
-        i = t
-        N1 = 0
-        cal_size = i+n_off
+        # Every offline point and all online points before time t.
+        score_indices = slice(current_index)
 
-        scores: List[float] = []
+    else:
+        raise ValueError(
+            f"Unknown reference_set_method: {reference_set_method!r}"
+        )
 
-        # score function: residual
-        # scores=list(np.abs(Y_aug[n_off:n_off+i]-mu_aug[n_off:n_off+i]))
-        # scores.append(math.inf)  # Append inf to scores
+    if qrf_model is None:
+        scores = np.abs(Y_aug[score_indices] - mu_aug[score_indices]).tolist()
+    else:
+        X_aug = np.concatenate((X_off, X_on))
+        scores = compute_cqr_score_batch(
+            qrf_model, X_aug[score_indices], Y_aug[score_indices], alpha
+        ).tolist()
 
-        # v_cut = np.quantile(scores, 1-alpha, interpolation='higher')
-        # return mu_aug[n_off+i] - v_cut, mu_aug[n_off+i] + v_cut, cal_size
+    b_size = len(scores)
+    if reference_set_method == "ours":
+        if cal_size != b_size + N1:
+            raise RuntimeError(
+                "Reference-set accounting error: "
+                "cal_size must equal len(scores) + N1."
+            )
+        # The p-value denominator is exactly len(scores) + N1.
+        v_cut = get_smoothed_cutoff_with_N1(
+            scores=scores,
+            alpha=alpha,
+            N1=N1,
+            quantile_method=quantile_method
+        )
 
-        # score function: CQR
-        scores = compute_cqr_score_batch(qrf_model, X_aug[n_off:n_off+i], Y_aug[n_off:n_off+i]).tolist()
-        scores.append(math.inf)  # Append inf as before
-        
+    else:
+        cal_size = b_size
+        v_cut = get_standard_conformal_cutoff(scores=scores, alpha=alpha)
 
-        pred_test = qrf_model.predict(X_aug[n_off+i].reshape(1,-1), quantiles=[0.2, 0.8])
-        q_lower = pred_test[:,0][0]
-        q_upper = pred_test[:,1][0]
+    if qrf_model is None:
+        lower = upper = mu_on[t]
+    else:
+        q_lower, q_upper = predict_cqr_bounds(qrf_model, X_on[t].reshape(1, -1), alpha)
+        lower, upper = q_lower[0], q_upper[0]
 
-        v_cut = get_smoothed_cutoff_with_N1(scores, alpha, N1, quantile_method=quantile_method)
-        return q_lower - v_cut, q_upper + v_cut, cal_size
-        
-
-def compute_cqr_score(qrf_model: RandomForestQuantileRegressor, X: np.ndarray, Y: float) -> float:
-    """
-    Compute CQR score for a given X and Y.
-    """
-    pred = qrf_model.predict(X.reshape(1,-1), quantiles=[0.2, 0.8])
-    q_lower = pred[:,0][0]
-    q_upper = pred[:,1][0]
-    score=max(q_lower-Y, Y-q_upper)
-    return score
-
-def compute_cqr_score_batch(qrf_model, X: np.ndarray, Y: np.ndarray) -> np.ndarray:
-    """
-    Compute CQR scores for a batch of X and Y.
-    
-    Args:
-        qrf_model: RandomForestQuantileRegressor model
-        X: np.ndarray of shape (n_samples, n_features), input features
-        Y: np.ndarray of shape (n_samples,), true values
-    
-    Returns:
-        np.ndarray of shape (n_samples,), CQR scores
-    """
-    # Predict lower and upper quantiles for all points in X
-    pred = qrf_model.predict(X, quantiles=[0.2, 0.8])  # Shape: (n_samples, 2)
-    q_lower = pred[:, 0]  # Lower quantile predictions
-    q_upper = pred[:, 1]  # Upper quantile predictions
-    
-    # Compute CQR score: max(q_lower - Y, Y - q_upper)
-    scores = np.maximum(q_lower - Y, Y - q_upper)
-    
-    return scores
+    return lower - v_cut, upper + v_cut, cal_size, b_size

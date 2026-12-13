@@ -1,4 +1,8 @@
-from config import method
+# File: decision_permutation/selection.py
+if __package__:
+    from .config import method
+else:
+    from config import method
 from typing import List
 import numpy as np
 
@@ -10,7 +14,7 @@ def selection_rule_covariate_dependent(
 ) -> bool:
     """
     Selection rule: quantile or weighted quantile or weighted average.
-    
+
     Parameters
     ----------
     mu_t : float
@@ -23,19 +27,21 @@ def selection_rule_covariate_dependent(
     if len(mu_history) == 0:
         return False
 
-    q = 0.9  
+    q = 0.9  # Quantile level.
 
     if method == "quantile":
+        # Unweighted quantile.
         threshold = np.quantile(mu_history, q)
 
     elif method == "weighted_quantile":
         values = np.array(mu_history)
         n = len(values)
-        
+
         distances = np.arange(n, 0, -1)
+        # Exponential decay gives more weight to recent predictions.
         raw_weights = 0.5 ** distances
         weights = raw_weights / raw_weights.sum()
-        
+
 
         sorter = np.argsort(values)
         sorted_vals = values[sorter]
@@ -44,11 +50,12 @@ def selection_rule_covariate_dependent(
         cum_weights = np.cumsum(sorted_weights)
         idx = np.searchsorted(cum_weights, q, side="left")
         threshold = sorted_vals[min(idx, n - 1)]
-    
+
     elif method == "weighted_average":
         values = np.array(mu_history)
         n = len(values)
         distances = np.arange(n, 0, -1)
+        # Exponential decay gives more weight to recent predictions.
         raw_weights = 0.5 ** distances
         weights = raw_weights / raw_weights.sum()
         threshold = np.sum(values * weights) / np.sum(weights)

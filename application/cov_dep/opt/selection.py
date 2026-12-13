@@ -1,50 +1,50 @@
-from config import method
+# File: online optimization selection rule/selection.py
+if __package__:
+    from .config import method
+else:
+    from config import method
 from typing import List
 import numpy as np
 
 
 def selection_rule_optimization(
-    mu_1: List[float],
-    mu_2: List[float],
-    mu_3: List[float],
+    mu_linear: List[float],
+    mu_random_forest: List[float],
+    mu_polynomial: List[float],
     method: str = method
 ) -> bool:
     """
     Selection rule: online optimization.
-    
+
     Parameters
     ----------
-    mu_1 : List[float]
-        mu_1 of the current test point.
-    mu_2 : List[float]
-        mu_2 of the current test point.
-    mu_3 : List[float]
-        mu_3 of the current test point.
+    mu_linear, mu_random_forest, mu_polynomial : List[float]
+        Prediction sequences through the current test point, one per model.
     method : str, optional
-        "optimization".
+        "direct" or "optimization".
     """
-    if len(mu_1) == 0:
+    if len(mu_linear) == 0:
         return False
 
     if method == "direct":
-        eta = 0.01  
-        gamma = 0.4  
-        tau = 0.0  
+        eta = 0.01  # Step size.
+        gamma = 0.4  # Target selection fraction.
+        tau = 0.0   # Initial threshold.
 
         phi = False
-        for i in range(len(mu_1)):
-            mus = [mu_1[i], mu_2[i], mu_3[i]]
+        for i in range(len(mu_linear)):
+            mus = [mu_linear[i], mu_random_forest[i], mu_polynomial[i]]
             s_t = np.var(mus)
             phi = s_t >= tau
-            tau += eta * (int(phi) - gamma)  
+            tau += eta * (int(phi) - gamma)  # Treat phi as 0 or 1.
         return phi
-    
+
     elif method == "optimization":
-        gamma = 0.4  
+        gamma = 0.4  # Target selection fraction.
 
         past_s = []
-        for i in range(len(mu_1) - 1):
-            mus = [mu_1[i], mu_2[i], mu_3[i]]
+        for i in range(len(mu_linear) - 1):
+            mus = [mu_linear[i], mu_random_forest[i], mu_polynomial[i]]
             past_s.append(np.var(mus))
 
         past_len = len(past_s)
@@ -73,18 +73,16 @@ def selection_rule_optimization(
                 break
 
         # Compute s_t for current
-        current_i = len(mu_1) - 1
-        mus_current = [mu_1[current_i], mu_2[current_i], mu_3[current_i]]
+        current_i = len(mu_linear) - 1
+        mus_current = [mu_linear[current_i], mu_random_forest[current_i], mu_polynomial[current_i]]
         s_t = np.var(mus_current)
 
         if tau == np.inf:
             return False
         else:
             return s_t >= tau
-    
-    
+
+
 
     else:
         raise ValueError(f"Unknown method: {method!r}")
-
-

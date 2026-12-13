@@ -34,14 +34,15 @@ python parallel_experiment.py
 
 ## 2. Simulation
 
-The simulation code follow the same structure as the application code. 
+The simulation uses the synthetic data generator in `simulation/data.py`.
+Both absolute-residual and conformalized quantile regression (CQR) scores use
+the interval code in `simulation/interval.py` and support `ours` and `vanilla`.
 
-The main differences from the application setting are:
+In `simulation/config.py`, `score_type = "residual"` runs the residual experiment
+with `model_type`, and `score_type = "cqr"` runs the CQR experiment with
+`cqr_model_type` for the point predictions used by the selection rule. The CQR
+runner fits its quantile forest once before starting the simulations.
 
-- the **data-generating process** in `data.py` has been replaced with two synthetic models;  
-- `interval.py` includes an additional option for the **CQR score function**.
-
-To reproduce any simulation experiment, one can adjust the settings and code in each file, and run:
 
 ```
 python parallel_experiment.py
